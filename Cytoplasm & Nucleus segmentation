@@ -1,0 +1,187 @@
+/*===========================================================================
+ * Macro        : Intensity measurement of nuclei and cytoplasm 
+ * Description  : This macro performs intensity measurements of nuclei 
+ * and cytoplasm in fluorescence microscopy images using StarDist segmentation
+ * for nuclei and Cellpose for cytoplasm.
+ *
+ * Facility     : Advanced Light Microscopy Facility (SMOA), CBM
+ * Author       : Carlos Gallego-Garcia
+ * Date Created : 2026-02-19
+ * Version      : 1.1
+ * Last Updated : 
+ * 
+ * Plugins required:
+ * 	- PTBIOP (Cellpose integration)
+ * 	- CSBDeep
+ * 	- TensorFlow
+ * 	- IJPB plugins (MorpholibJ)
+ * 
+ *=========================================================================*/
+  
+// Workspace initialization
+	if (nImages > 0) { run("Close All"); } // Close all open images
+    if (isOpen("ROI Manager")) { roiManager("reset"); selectWindow("ROI Manager"); run("Close"); } // Close ROI Manager if open
+    if (isOpen("Results")) { selectWindow("Results"); run("Close"); } // Close Results table if open
+	run("Collect Garbage");	// Free up unused ram memory
+	run("Bio-Formats Macro Extensions"); // Activate Bio-Formats Macro Extensions
+
+// User-defined parameters
+    Dialog.create("Segmentation and Measurement Parameters");
+    Dialog.addDirectory("Select raw images folder:", File.getDefaultDir);
+    Dialog.addString("Cellpose conda environment path:", "");
+    Dialog.addNumber("Minimum cell size (µm^2):", 20); Dialog.addToSameRow();
+    Dialog.addNumber("Maximum cell size (µm^2):", 300);
+    Dialog.addNumber("Dapi channel number:", 1); Dialog.addToSameRow();
+    Dialog.addNumber("Cytoplasm channel number:", 3); Dialog.addToSameRow();
+    Dialog.addNumber("Measurement channel number:", 2);
+    Dialog.show();
+    
+    inputPath = Dialog.getString();  // Path to the folder containing the raw images
+    outputPath = inputPath+File.separator+"Results"+File.separator; // Set output directory for the generated results
+	File.makeDirectory(outputPath); // Create the defined output folder
+    cellposeEnv = Dialog.getString();   // Path to the Cellpose conda environment (adjust this path according to your system setup)
+    minCell = Dialog.getNumber();       // Minimum cell size in square microns µm^2
+    maxCell = Dialog.getNumber();       // Maximum cell size in square microns µm^2
+    dapiCh = Dialog.getNumber();        // Channel number for Dapi (nuclei) in the input images (adjust this according to your image setup)
+    cytoCh = Dialog.getNumber();        // Channel number for cytoplasm in the input images (adjust this according to your image setup)
+    measureCh = Dialog.getNumber();     // Channel number to be measured in the original image (adjust this according to your image setup)
+
+// Set measurement options for subsequent analyses
+	run("Set Measurements...", "area mean area_fraction limit display redirect=None decimal=3");
+
+// Create ResultsTable for storing the measurement results
+	if (isOpen("ResultsTable")) { close("ResultsTable"); Table.create("ResultsTable"); } // Check if the "ResultsTable" is already open, if so, close it and create a new one; otherwise, just create a new "ResultsTable"
+	else { Table.create("ResultsTable"); } // Create a new "ResultsTable" if it is not already open
+    row = 0;
+
+// Get list of image files in the input directory
+    fileList = getFileList(inputPath);
+    nFiles = lengthOf(fileList);
+
+// Loop through each file in the input directory
+    for (i = 0; i < nFiles; i++) {
+        fileName = fileList[i];
+        if (endsWith(fileName, ".tif") || endsWith(fileName, ".tiff") || endsWith(fileName, ".czi") || endsWith(fileName, ".nd2") || endsWith(fileName, ".lif")) { // Check if the file is an image
+            print(i+1 + " of " + nFiles + " Processing: " + fileName);
+            run("Bio-Formats Importer", "open=[" + inputPath + fileName + "] autoscale color_mode=Default view=Hyperstack stack_order=XYCZT"); // Import the image using Bio-Formats with specified options
+
+            imgID = getImageID(); // Get the ID of the currently opened image
+            imgName = File.nameWithoutExtension; // Get the name of the image without the file extension
+
+            run("Duplicate...", "title=nuclei duplicate channels="+dapiCh); // Create a duplicate of the Dapi channel for nuclei segmentation
+            selectImage(imgID);
+            run("Duplicate...", "title=cytoplasm duplicate channels="+cytoCh); // Create a duplicate of the cytoplasm channel for cytoplasm segmentation
+            run("Tile");
+            
+        // Nuclei segmentation using starDist and measurement
+        	getPixelSize(unit, pixelWidth, pixelHeight); // Get the pixel size of the image for later use in filtering ROIs by area
+            run("Command From Macro", "command=[de.csbdresden.stardist.StarDist2D], args=['input':'nuclei', 'modelChoice':'Versatile (fluorescent nuclei)', 'normalizeInput':'true', 'percentileBottom':'1.0', 'percentileTop':'99.8', 'probThresh':'0.5', 'nmsThresh':'0.4', 'outputType':'Both', 'nTiles':'1', 'excludeBoundary':'2', 'roiPosition':'Automatic', 'verbose':'false', 'showCsbdeepProgress':'false', 'showProbAndDist':'false'], process=[false]"); // Run StarDist plugin on the "nuclei" image with specified options
+            nucRois = labelFiltering(minCell, maxCell, pixelWidth, outputPath); // Get the number of ROIs generated by StarDist after filtering
+            
+        // Cytoplasm segmentation using Cellpose and measurement
+            selectWindow("cytoplasm");
+            run("Enhance Local Contrast (CLAHE)", "blocksize=127 histogram=256 maximum=3 mask=*None*");
+            run("Cellpose ...", "env_path="+cellposeEnv+" env_type=conda model=cpsam model_path=path\\to\\own_cellpose_model diameter=120.0 additional_flags=[--use_gpu, --flow_threshold, 0.4, --cellprob_threshold, 0.0] ch1=0 ch2=0");
+            run("Label image to ROIs");
+            
+            selectWindow("cytoplasm");
+            roiManager("show all without labels");
+            run("Flatten");
+            saveAs("Tif", outputPath+imgName+"_citoplasma.tif"); close();
+
+            nucleiMeasurements = newArray();
+            citoMeasurements = newArray();
+
+            for(c=0; c<roiManager("count"); c++) {
+                selectWindow("LabelledNuclei"); // Select the Cellpose output image with the labelled cytoplasm
+                roiManager("select", c); // Select the c-th ROI from the ROI Manager
+                getStatistics(area, mean, min, max, std, histogram); // Get the statistics of the selected ROI
+                if (mean > 0) {
+                // Nuclei mask
+                    selectWindow("LabelledNuclei");
+                    roiManager("select", c);
+                    run("Duplicate...", "title=citoNuclei duplicate"); // Create a duplicate of the StarDist output image for measurement
+                    run("Clear Outside"); run("Select None"); // Clear the area outside the selected ROI in the duplicate image to create a mask for measurement
+                // Citoplasm mask
+                    selectWindow("cytoplasm-cellpose"); // Select the Cellpose output image with the labelled cytoplasm
+                    roiManager("select", c);
+                    run("Duplicate...", "title=cytoRoi duplicate");// Create a duplicate of the Cellpose output image for measurement
+                    run("Clear Outside"); run("Select None"); // Clear the area outside the selected ROI in the duplicate image to create a mask for measurement
+                // Measurement
+                    selectImage(imgID); // Select the original image for measurement
+                    roiManager("select", c); // Select the c-th ROI from the ROI Manager
+                    run("Duplicate...", "title=cytoMeasure duplicate channels="+measureCh); run("Select None");
+                    run("Tile");
+                    selectWindow("citoNuclei"); // Select the nuclei mask image
+                    setThreshold(1, 65535);
+                    run("Create Selection");
+
+                    selectWindow("cytoRoi"); // Select the cytoplasm mask image
+                    run("Restore Selection");
+                    run("Measure");
+                    areaFrac = Table.get("%Area", 0);
+                    close("Results");
+                    if (areaFrac > 80) { // Check if the area fraction of
+                        selectWindow("cytoMeasure"); // Select the measurement image
+                        run("Restore Selection");
+                        run("Measure"); // Measure the currently selected ROI and add the results to the "ResultsTable"
+                        nucleiMeasurements = Array.concat(nucleiMeasurements, Table.get("Mean", 0)); // Get the "Mean" column from the "ResultsTable" and store it in a variable for later use
+                        close("Results");
+
+                        selectWindow("cytoRoi"); // Select the cytoplasm mask image
+                        run("Restore Selection");
+                        run("Clear"); run("Select None"); 
+                        setThreshold(0.1000, 1000000000000000000000000000000.0000);
+                        run("Create Selection");
+                        selectWindow("cytoMeasure"); // Select the measurement image
+                        run("Restore Selection"); 
+                        run("Measure"); // Measure the currently selected ROI and add the results to the "ResultsTable" 
+                        citoMeasurements = Array.concat(citoMeasurements, Table.get("Mean", 0)); // Get the "Mean" column from the "ResultsTable" and store it in a variable for later use
+                        close("Results");
+                        close("citoNuclei"); close("cytoRoi"); close("cytoMeasure");
+                        
+                    }
+                }
+            }
+
+            selectWindow("ResultsTable");
+            Table.setColumn(imgName+"_Nuclei", nucleiMeasurements);
+            Table.setColumn(imgName+"_Citoplasm", citoMeasurements);
+            Table.update;
+        }
+        run("Close All"); // Close all open images before processing the next file
+    }
+	
+	selectWindow("ResultsTable");
+	saveAs("Results", outputPath+"Resultados.xls");
+	run("Close");
+
+
+
+/* ===========================================================================
+ * 	FUNCTIONS
+=========================================================================== */ 
+
+function labelFiltering(minCell, maxCell, pxSize, outputPath) { 
+		if (isOpen("Label Image")) { selectImage("Label Image"); run("Kill Borders"); close("Label Image"); rename("Label Image"); }
+		else if (isOpen("Dapi-cellpose")) { selectImage("Dapi-cellpose"); run("Remove Border Labels", "left right top bottom"); close("Label Image"); rename("Label Image"); }
+		
+        selectWindow("Label Image");
+        
+        // Ejecucion en pixeles
+        run("Label Size Filtering", "operation=Greater_Than size="+minCell/pow(pxSize, 2));
+		close("Label Image");
+		run("Label Size Filtering", "operation=Lower_Than size="+maxCell/pow(pxSize, 2));
+		close("Label-sizeFilt");
+		rename("LabelledNuclei");
+        run("Label image to ROIs");
+
+		nRois = roiManager("count");
+        selectImage("nuclei");
+        roiManager("show all without labels");
+        run("Flatten");
+        saveAs("Tif", outputPath+imgName+"_nucleos.tif"); close();
+        close("nuclei");
+		return nRois
+	}
+
